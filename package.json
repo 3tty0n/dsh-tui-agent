@@ -1,0 +1,40 @@
+{
+  "name": "@3tty0n/dsh-tui-agent",
+  "version": "0.1.0",
+  "description": "CLI and MCP server adapter that lets external agents send prompts to running dsh-tui sessions",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "dsh-tui-agent": "./bin/dsh-tui-agent.js"
+  },
+  "exports": {
+    ".": "./src/channel.js",
+    "./cli": "./src/cli.js",
+    "./mcp": "./src/mcp.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "README.ja.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/3tty0n/dsh-tui-agent.git"
+  },
+  "keywords": [
+    "dsh-tui",
+    "dsh",
+    "mcp",
+    "claude-code",
+    "codex",
+    "deepseek-harness"
+  ]
+}
