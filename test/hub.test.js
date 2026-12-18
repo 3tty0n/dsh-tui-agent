@@ -10,6 +10,7 @@ import {
   getStatus,
   listAgents,
   listMessages,
+  pruneHub,
   receiveMessages,
   registerAgent,
   replyToMessage,
@@ -439,4 +440,41 @@ test('detectHarnessIdentity recognizes harness session environment variables', (
   assert.equal(claude.kind, 'claude-code')
   assert.match(claude.name, /^claude-abcdef12$/)
   assert.equal(detectHarnessIdentity({}), null)
+})
+
+test('message TTL expires queued deliveries and pruneHub removes old data', async (t) => {
+  const { project } = useInjectFixture(t)
+  registerAgent({ name: 'alice', kind: 'claude-code', cwd: project })
+  registerAgent({ name: 'bob', kind: 'codex', cwd: project })
+  t.after(() => {
+    unregisterAgent({ name: 'alice' })
+    unregisterAgent({ name: 'bob' })
+  })
+
+  const temporary = await dispatchSend({
+    from: 'alice',
+    to: 'bob',
+    text: 'temporary',
+    ttlMs: 20,
+  })
+  assert.equal(temporary.expires_at !== null, true)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  const inbox = await receiveMessages({ agentId: 'bob' })
+  assert.equal(inbox.messages.length, 0)
+  const expired = await waitForResponse({ messageId: temporary.message_id, timeoutMs: 0 })
+  assert.equal(expired.status, 'expired')
+  assert.equal(expired.completed, false)
+  assert.equal(expired.delivery.state, 'expired')
+  const history = listMessages({ agentId: 'alice', withAgent: 'bob' })
+  assert.equal(history[0].expired, true)
+  assert.equal(history[0].expires_at !== null, true)
+
+  await dispatchSend({ from: 'alice', to: 'bob', text: 'old message' })
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const summary = pruneHub({ olderThanMs: 1 })
+  assert.equal(summary.expired_messages, 1)
+  assert.ok(summary.messages_removed >= 1)
+  assert.ok(summary.requests_removed >= 2)
+  assert.equal(listMessages({ agentId: 'alice' }).length, 0)
+  assert.equal((await receiveMessages({ agentId: 'bob' })).messages.length, 0)
 })

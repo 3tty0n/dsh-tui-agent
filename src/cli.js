@@ -12,20 +12,36 @@ import { runMcp } from './mcp.js'
 import {
   DEFAULT_WAIT_MS,
   MAX_WAIT_MS,
+  MAX_TTL_MS,
   broadcastMessage,
   dispatchSend,
   getStatus,
   listAgents,
   listMessages,
+  pruneHub,
   receiveMessages,
   waitForResponse,
 } from './hub.js'
+import {
+  claimPaths,
+  createTask,
+  listClaims,
+  listTasks,
+  pruneClaims,
+  releaseClaims,
+  updateTask,
+} from './collab.js'
+import { startDashboardServer } from './ui.js'
 import { VERSION } from './version.js'
 
 export const PROGRAM_NAME = 'mcp-agent-postbox'
 
 function defaultIo() {
   return { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr }
+}
+
+function defaultAgentName() {
+  return process.env.AGENT_POSTBOX_AGENT_NAME ?? process.env.DSH_TUI_AGENT_NAME ?? 'cli'
 }
 
 function parseValue(args, index, token, flag) {
@@ -69,6 +85,7 @@ function parseSendArgs(argv) {
     replyTo: undefined,
     idempotencyKey: undefined,
     wake: false,
+    ttlMs: undefined,
     sessionId: undefined,
     pid: undefined,
     cwd: undefined,
@@ -117,6 +134,10 @@ function parseSendArgs(argv) {
       index = next
     } else if (token === '--wake') {
       options.wake = true
+    } else if (token === '--ttl' || token.startsWith('--ttl=')) {
+      const [value, next] = parseValue(argv, index, token, '--ttl')
+      options.ttlMs = parseTtlValue(value, '--ttl')
+      index = next
     } else if (token === '-s' || token === '--session' || token.startsWith('--session=')) {
       const flag = token === '-s' ? '--session' : token
       const [value, next] = parseValue(argv, index, flag, '--session')
@@ -163,6 +184,17 @@ function parseWaitValue(value, flag, allowZero = true) {
   const number = Number(value)
   if (number > MAX_WAIT_MS || (!allowZero && number <= 0)) {
     throw new AgentError('INVALID_ARGUMENT', `${flag} must be between ${allowZero ? 0 : 1} and ${MAX_WAIT_MS}`)
+  }
+  return number
+}
+
+function parseTtlValue(value, flag) {
+  if (!/^\d+$/.test(value)) {
+    throw new AgentError('INVALID_ARGUMENT', `${flag} must be an integer in milliseconds`)
+  }
+  const number = Number(value)
+  if (number < 1 || number > MAX_TTL_MS) {
+    throw new AgentError('INVALID_ARGUMENT', `${flag} must be between 1 and ${MAX_TTL_MS}`)
   }
   return number
 }
@@ -309,6 +341,7 @@ function parseBroadcastArgs(argv) {
     cwd: undefined,
     includeOffline: false,
     wake: false,
+    ttlMs: undefined,
     stdin: false,
     help: false,
     positional: [],
@@ -328,6 +361,10 @@ function parseBroadcastArgs(argv) {
       options.json = true
     } else if (token === '--wake') {
       options.wake = true
+    } else if (token === '--ttl' || token.startsWith('--ttl=')) {
+      const [value, next] = parseValue(argv, index, token, '--ttl')
+      options.ttlMs = parseTtlValue(value, '--ttl')
+      index = next
     } else if (token === '--include-offline') {
       options.includeOffline = true
     } else if (token === '--stdin') {
@@ -397,6 +434,328 @@ function parseHistoryArgs(argv) {
       index = next
     } else {
       throw new AgentError('INVALID_ARGUMENT', `Unknown option for history: ${token}`)
+    }
+  }
+  return options
+}
+
+function parsePruneArgs(argv) {
+  const options = { json: false, olderThanDays: 7, help: false }
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (token === '-h' || token === '--help') {
+      options.help = true
+    } else if (token === '--json') {
+      options.json = true
+    } else if (token === '--older-than-days' || token.startsWith('--older-than-days=')) {
+      const [value, next] = parseValue(argv, index, token, '--older-than-days')
+      if (!/^\d+(\.\d+)?$/.test(value)) {
+        throw new AgentError('INVALID_ARGUMENT', '--older-than-days must be a non-negative number')
+      }
+      options.olderThanDays = Number(value)
+      index = next
+    } else {
+      throw new AgentError('INVALID_ARGUMENT', `Unknown option for prune: ${token}`)
+    }
+  }
+  return options
+}
+
+function parseClaimArgs(argv) {
+  const options = { json: false, ttlMs: undefined, note: undefined, from: undefined, help: false, paths: [] }
+  let literal = false
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (literal) {
+      options.paths.push(token)
+      continue
+    }
+    if (token === '--') {
+      literal = true
+    } else if (token === '-h' || token === '--help') {
+      options.help = true
+    } else if (token === '--json') {
+      options.json = true
+    } else if (token === '--ttl' || token.startsWith('--ttl=')) {
+      const [value, next] = parseValue(argv, index, token, '--ttl')
+      options.ttlMs = parseTtlValue(value, '--ttl')
+      index = next
+    } else if (token === '--note' || token.startsWith('--note=')) {
+      const [value, next] = parseValue(argv, index, token, '--note')
+      options.note = value
+      index = next
+    } else if (token === '--from' || token.startsWith('--from=')) {
+      const [value, next] = parseValue(argv, index, token, '--from')
+      if (value === '') throw new AgentError('INVALID_ARGUMENT', '--from requires an agent id')
+      options.from = value
+      index = next
+    } else if (token.startsWith('-')) {
+      throw new AgentError('INVALID_ARGUMENT', `Unknown option for claim: ${token}`)
+    } else {
+      options.paths.push(token)
+    }
+  }
+  if (!options.help && options.paths.length === 0) {
+    throw new AgentError('INVALID_ARGUMENT', 'claim requires at least one path')
+  }
+  return options
+}
+
+function parseClaimsArgs(argv) {
+  const options = { json: false, includeExpired: false, agentId: undefined, path: undefined, help: false }
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (token === '-h' || token === '--help') {
+      options.help = true
+    } else if (token === '--json') {
+      options.json = true
+    } else if (token === '--all') {
+      options.includeExpired = true
+    } else if (token === '--agent' || token.startsWith('--agent=')) {
+      const [value, next] = parseValue(argv, index, token, '--agent')
+      if (value === '') throw new AgentError('INVALID_ARGUMENT', '--agent requires an agent id')
+      options.agentId = value
+      index = next
+    } else if (token === '--path' || token.startsWith('--path=')) {
+      const [value, next] = parseValue(argv, index, token, '--path')
+      if (value === '') throw new AgentError('INVALID_ARGUMENT', '--path requires a path')
+      options.path = value
+      index = next
+    } else {
+      throw new AgentError('INVALID_ARGUMENT', `Unknown option for claims: ${token}`)
+    }
+  }
+  return options
+}
+
+function parseReleaseArgs(argv) {
+  const options = { json: false, claimId: undefined, all: false, from: undefined, help: false }
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (token === '-h' || token === '--help') {
+      options.help = true
+    } else if (token === '--json') {
+      options.json = true
+    } else if (token === '--all') {
+      options.all = true
+    } else if (token === '--from' || token.startsWith('--from=')) {
+      const [value, next] = parseValue(argv, index, token, '--from')
+      if (value === '') throw new AgentError('INVALID_ARGUMENT', '--from requires an agent id')
+      options.from = value
+      index = next
+    } else if (token.startsWith('-')) {
+      throw new AgentError('INVALID_ARGUMENT', `Unknown option for release: ${token}`)
+    } else if (options.claimId === undefined) {
+      options.claimId = token
+    } else {
+      throw new AgentError('INVALID_ARGUMENT', `Unexpected argument for release: ${token}`)
+    }
+  }
+  if (!options.help && !options.all && options.claimId === undefined) {
+    throw new AgentError('INVALID_ARGUMENT', 'release requires <claim_id> or --all')
+  }
+  return options
+}
+
+function parseTaskArgs(argv) {
+  if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
+    return { help: true }
+  }
+  const subcommand = argv[0]
+  const rest = argv.slice(1)
+  if (subcommand === 'create') {
+    const options = {
+      subcommand,
+      json: false,
+      from: undefined,
+      title: undefined,
+      description: undefined,
+      assignee: undefined,
+      status: undefined,
+      tags: [],
+      help: false,
+    }
+    for (let index = 0; index < rest.length; index++) {
+      const token = rest[index]
+      if (token === '-h' || token === '--help') options.help = true
+      else if (token === '--json') options.json = true
+      else if (token === '--title' || token.startsWith('--title=')) {
+        const [value, next] = parseValue(rest, index, token, '--title')
+        options.title = value
+        index = next
+      } else if (token === '--description' || token.startsWith('--description=')) {
+        const [value, next] = parseValue(rest, index, token, '--description')
+        options.description = value
+        index = next
+      } else if (token === '--assignee' || token.startsWith('--assignee=')) {
+        const [value, next] = parseValue(rest, index, token, '--assignee')
+        options.assignee = value
+        index = next
+      } else if (token === '--status' || token.startsWith('--status=')) {
+        const [value, next] = parseValue(rest, index, token, '--status')
+        options.status = value
+        index = next
+      } else if (token === '--tag' || token.startsWith('--tag=')) {
+        const [value, next] = parseValue(rest, index, token, '--tag')
+        options.tags.push(value)
+        index = next
+      } else if (token === '--from' || token.startsWith('--from=')) {
+        const [value, next] = parseValue(rest, index, token, '--from')
+        if (value === '') throw new AgentError('INVALID_ARGUMENT', '--from requires an agent id')
+        options.from = value
+        index = next
+      } else {
+        throw new AgentError('INVALID_ARGUMENT', `Unknown option for task create: ${token}`)
+      }
+    }
+    if (!options.help && (options.title === undefined || options.title === '')) {
+      throw new AgentError('INVALID_ARGUMENT', 'task create requires --title <title>')
+    }
+    return options
+  }
+  if (subcommand === 'list') {
+    const options = {
+      subcommand,
+      json: false,
+      status: undefined,
+      assignee: undefined,
+      createdBy: undefined,
+      limit: 50,
+      help: false,
+    }
+    for (let index = 0; index < rest.length; index++) {
+      const token = rest[index]
+      if (token === '-h' || token === '--help') options.help = true
+      else if (token === '--json') options.json = true
+      else if (token === '--status' || token.startsWith('--status=')) {
+        const [value, next] = parseValue(rest, index, token, '--status')
+        options.status = value
+        index = next
+      } else if (token === '--assignee' || token.startsWith('--assignee=')) {
+        const [value, next] = parseValue(rest, index, token, '--assignee')
+        options.assignee = value
+        index = next
+      } else if (token === '--created-by' || token.startsWith('--created-by=')) {
+        const [value, next] = parseValue(rest, index, token, '--created-by')
+        options.createdBy = value
+        index = next
+      } else if (token === '--limit' || token.startsWith('--limit=')) {
+        const [value, next] = parseValue(rest, index, token, '--limit')
+        if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) {
+          throw new AgentError('INVALID_ARGUMENT', '--limit must be an integer between 1 and 100')
+        }
+        options.limit = Number(value)
+        index = next
+      } else {
+        throw new AgentError('INVALID_ARGUMENT', `Unknown option for task list: ${token}`)
+      }
+    }
+    return options
+  }
+  if (subcommand === 'update') {
+    const options = {
+      subcommand,
+      json: false,
+      from: undefined,
+      taskId: undefined,
+      title: undefined,
+      description: undefined,
+      assignee: undefined,
+      clearAssignee: false,
+      status: undefined,
+      result: undefined,
+      help: false,
+    }
+    for (let index = 0; index < rest.length; index++) {
+      const token = rest[index]
+      if (token === '-h' || token === '--help') options.help = true
+      else if (token === '--json') options.json = true
+      else if (token === '--clear-assignee') options.clearAssignee = true
+      else if (token === '--title' || token.startsWith('--title=')) {
+        const [value, next] = parseValue(rest, index, token, '--title')
+        options.title = value
+        index = next
+      } else if (token === '--description' || token.startsWith('--description=')) {
+        const [value, next] = parseValue(rest, index, token, '--description')
+        options.description = value
+        index = next
+      } else if (token === '--assignee' || token.startsWith('--assignee=')) {
+        const [value, next] = parseValue(rest, index, token, '--assignee')
+        options.assignee = value
+        index = next
+      } else if (token === '--status' || token.startsWith('--status=')) {
+        const [value, next] = parseValue(rest, index, token, '--status')
+        options.status = value
+        index = next
+      } else if (token === '--result' || token.startsWith('--result=')) {
+        const [value, next] = parseValue(rest, index, token, '--result')
+        options.result = value
+        index = next
+      } else if (token === '--from' || token.startsWith('--from=')) {
+        const [value, next] = parseValue(rest, index, token, '--from')
+        if (value === '') throw new AgentError('INVALID_ARGUMENT', '--from requires an agent id')
+        options.from = value
+        index = next
+      } else if (token.startsWith('-')) {
+        throw new AgentError('INVALID_ARGUMENT', `Unknown option for task update: ${token}`)
+      } else if (options.taskId === undefined) {
+        options.taskId = token
+      } else {
+        throw new AgentError('INVALID_ARGUMENT', `Unexpected argument for task update: ${token}`)
+      }
+    }
+    if (!options.help && options.taskId === undefined) {
+      throw new AgentError('INVALID_ARGUMENT', 'task update requires <task_id>')
+    }
+    return options
+  }
+  throw new AgentError('INVALID_ARGUMENT', `Unknown task subcommand: ${subcommand}`)
+}
+
+function parseUiArgs(argv) {
+  const options = { host: '127.0.0.1', port: 8787, help: false }
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (token === '-h' || token === '--help') options.help = true
+    else if (token === '--host' || token.startsWith('--host=')) {
+      const [value, next] = parseValue(argv, index, token, '--host')
+      if (value === '') throw new AgentError('INVALID_ARGUMENT', '--host requires a value')
+      options.host = value
+      index = next
+    } else if (token === '--port' || token.startsWith('--port=')) {
+      const [value, next] = parseValue(argv, index, token, '--port')
+      if (!/^\d+$/.test(value) || Number(value) > 65535) {
+        throw new AgentError('INVALID_ARGUMENT', '--port must be an integer between 0 and 65535')
+      }
+      options.port = Number(value)
+      index = next
+    } else {
+      throw new AgentError('INVALID_ARGUMENT', `Unknown option for ui: ${token}`)
+    }
+  }
+  return options
+}
+
+function parseRemindArgs(argv) {
+  const options = { json: false, agent: undefined, limit: 100, help: false }
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (token === '-h' || token === '--help') options.help = true
+    else if (token === '--json') options.json = true
+    else if (token === '--agent' || token.startsWith('--agent=')) {
+      const [value, next] = parseValue(argv, index, token, '--agent')
+      if (value === '') throw new AgentError('INVALID_ARGUMENT', '--agent requires an agent id')
+      options.agent = value
+      index = next
+    } else if (token === '--limit' || token.startsWith('--limit=')) {
+      const [value, next] = parseValue(argv, index, token, '--limit')
+      if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) {
+        throw new AgentError('INVALID_ARGUMENT', '--limit must be an integer between 1 and 100')
+      }
+      options.limit = Number(value)
+      index = next
+    } else {
+      throw new AgentError('INVALID_ARGUMENT', `Unknown option for remind: ${token}`)
     }
   }
   return options
@@ -490,6 +849,7 @@ async function runSend(argv, io) {
     replyTo: options.replyTo,
     idempotencyKey: options.idempotencyKey,
     wake: options.wake,
+    ttlMs: options.ttlMs,
     text,
     submit: submitted,
     timeoutMs: options.timeoutMs,
@@ -531,6 +891,7 @@ async function runBroadcast(argv, io) {
     cwd: options.cwd,
     includeOffline: options.includeOffline,
     wake: options.wake,
+    ttlMs: options.ttlMs,
   })
   if (options.json) {
     printJson(io, result)
@@ -577,6 +938,215 @@ async function runHistory(argv, io) {
   return 0
 }
 
+async function runPrune(argv, io) {
+  const options = parsePruneArgs(argv)
+  if (options.help) {
+    io.stdout.write(usage())
+    return 0
+  }
+  const olderThanMs = Math.round(options.olderThanDays * 24 * 60 * 60 * 1000)
+  const result = {
+    ok: true,
+    ...pruneHub({ olderThanMs }),
+    claims_removed: pruneClaims(),
+  }
+  if (options.json) {
+    printJson(io, result)
+    return 0
+  }
+  io.stdout.write(
+    `pruned: expired_messages ${result.expired_messages}, messages_removed ${result.messages_removed}, requests_removed ${result.requests_removed}, idempotency_removed ${result.idempotency_removed}, claims_removed ${result.claims_removed}\n`,
+  )
+  return 0
+}
+
+async function runClaim(argv, io) {
+  const options = parseClaimArgs(argv)
+  if (options.help) {
+    io.stdout.write(usage())
+    return 0
+  }
+  const claim = claimPaths({
+    agentId: options.from ?? defaultAgentName(),
+    paths: options.paths,
+    cwd: process.cwd(),
+    ttlMs: options.ttlMs,
+    note: options.note,
+  })
+  if (options.json) {
+    printJson(io, claim)
+    return 0
+  }
+  io.stdout.write(
+    `claimed ${claim.claim_id} by ${claim.agent_id} until ${claim.expires_at}: ${claim.paths.join(', ')}\n`,
+  )
+  return 0
+}
+
+async function runClaims(argv, io) {
+  const options = parseClaimsArgs(argv)
+  if (options.help) {
+    io.stdout.write(usage())
+    return 0
+  }
+  const claims = listClaims({
+    includeExpired: options.includeExpired,
+    agentId: options.agentId,
+    path: options.path,
+    cwd: process.cwd(),
+  })
+  if (options.json) {
+    printJson(io, { ok: true, claims })
+    return 0
+  }
+  if (claims.length === 0) {
+    io.stdout.write('No claims.\n')
+    return 0
+  }
+  for (const claim of claims) {
+    io.stdout.write(
+      `${claim.claim_id}  agent ${claim.agent_id}  expires ${claim.expires_at}${claim.expired ? ' (expired)' : ''}  ${claim.paths.join(', ')}${claim.note ? `  note: ${claim.note}` : ''}\n`,
+    )
+  }
+  return 0
+}
+
+async function runRelease(argv, io) {
+  const options = parseReleaseArgs(argv)
+  if (options.help) {
+    io.stdout.write(usage())
+    return 0
+  }
+  const result = releaseClaims({
+    agentId: options.from ?? defaultAgentName(),
+    claimId: options.claimId,
+    all: options.all,
+  })
+  if (options.json) {
+    printJson(io, result)
+    return 0
+  }
+  io.stdout.write(`released ${result.count} claim(s)\n`)
+  return 0
+}
+
+async function runTask(argv, io) {
+  const options = parseTaskArgs(argv)
+  if (options.help) {
+    io.stdout.write(usage())
+    return 0
+  }
+  if (options.subcommand === 'create') {
+    const task = createTask({
+      createdBy: options.from ?? defaultAgentName(),
+      title: options.title,
+      description: options.description,
+      assignee: options.assignee,
+      tags: options.tags,
+      status: options.status === undefined ? 'open' : options.status,
+    })
+    if (options.json) {
+      printJson(io, task)
+      return 0
+    }
+    io.stdout.write(`created ${task.task_id} [${task.status}] ${task.title}\n`)
+    return 0
+  }
+  if (options.subcommand === 'list') {
+    const tasks = listTasks({
+      status: options.status,
+      assignee: options.assignee,
+      createdBy: options.createdBy,
+      limit: options.limit,
+    })
+    if (options.json) {
+      printJson(io, { ok: true, tasks })
+      return 0
+    }
+    if (tasks.length === 0) {
+      io.stdout.write('No tasks.\n')
+      return 0
+    }
+    for (const task of tasks) {
+      io.stdout.write(
+        `${task.task_id}  [${task.status}]${task.assignee ? ` @${task.assignee}` : ''}  ${task.title}${task.result ? `  result: ${task.result}` : ''}\n`,
+      )
+    }
+    return 0
+  }
+  const task = updateTask({
+    updatedBy: options.from ?? defaultAgentName(),
+    taskId: options.taskId,
+    title: options.title,
+    description: options.description,
+    assignee: options.clearAssignee ? null : options.assignee,
+    status: options.status,
+    result: options.result,
+  })
+  if (options.json) {
+    printJson(io, task)
+    return 0
+  }
+  io.stdout.write(`updated ${task.task_id} [${task.status}]${task.assignee ? ` @${task.assignee}` : ''}\n`)
+  return 0
+}
+
+async function runRemind(argv, io) {
+  const options = parseRemindArgs(argv)
+  if (options.help) {
+    io.stdout.write(usage())
+    return 0
+  }
+  const agentId = options.agent ?? defaultAgentName()
+  const result = await receiveMessages({
+    agentId,
+    waitMs: 0,
+    limit: options.limit,
+    peek: true,
+  })
+  const payload = {
+    ok: true,
+    agent_id: agentId,
+    unread_count: result.messages.length,
+    truncated: result.messages.length >= options.limit,
+    messages: result.messages.map((message) => ({
+      message_id: message.message_id,
+      from: message.from,
+      to: message.to,
+      sent_at: message.sent_at,
+      reply_to: message.reply_to,
+    })),
+  }
+  if (options.json) {
+    printJson(io, payload)
+    return 0
+  }
+  io.stdout.write(
+    result.messages.length === 0
+      ? 'no unread messages\n'
+      : `${result.messages.length} unread${payload.truncated ? '+' : ''} message(s)\n`,
+  )
+  return 0
+}
+
+async function runUi(argv, io) {
+  const options = parseUiArgs(argv)
+  if (options.help) {
+    io.stdout.write(usage())
+    return 0
+  }
+  const dashboard = await startDashboardServer({ host: options.host, port: options.port })
+  io.stdout.write(`mcp-agent-postbox dashboard: ${dashboard.url}\n`)
+  await new Promise((resolve) => {
+    const stop = () => {
+      dashboard.close().then(resolve, resolve)
+    }
+    process.once('SIGINT', stop)
+    process.once('SIGTERM', stop)
+  })
+  return 0
+}
+
 async function runAgents(argv, io) {
   const options = parseAgentsArgs(argv)
   if (options.help) {
@@ -618,11 +1188,7 @@ async function runReceive(argv, io) {
     io.stdout.write(usage())
     return 0
   }
-  const agentId =
-    options.agent ??
-    process.env.AGENT_POSTBOX_AGENT_NAME ??
-    process.env.DSH_TUI_AGENT_NAME ??
-    'cli'
+  const agentId = options.agent ?? defaultAgentName()
   const result = await receiveMessages({
     agentId,
     waitMs: options.waitMs,
@@ -697,6 +1263,15 @@ Usage:
   ${PROGRAM_NAME} broadcast --stdin [options]
   ${PROGRAM_NAME} agents [--json] [--all] [--kind <kind>] [--cwd <dir>]
   ${PROGRAM_NAME} history [--agent <id>] [--with <id>] [--conversation <id>] [--limit <n>] [--json]
+  ${PROGRAM_NAME} claim [--from <id>] [--ttl <ms>] [--note <text>] <path...>
+  ${PROGRAM_NAME} claims [--all] [--agent <id>] [--path <path>] [--json]
+  ${PROGRAM_NAME} release [--from <id>] <claim_id> | --all [--json]
+  ${PROGRAM_NAME} task create --title <title> [options]
+  ${PROGRAM_NAME} task list [options]
+  ${PROGRAM_NAME} task update <task_id> [options]
+  ${PROGRAM_NAME} prune [--older-than-days <n>] [--json]
+  ${PROGRAM_NAME} remind [--agent <id>] [--limit <n>] [--json]
+  ${PROGRAM_NAME} ui [--host <host>] [--port <port>]
   ${PROGRAM_NAME} receive [--agent <id>] [--wait <ms>] [--peek] [--json]
   ${PROGRAM_NAME} wait --message <message_id> [--timeout <ms>] [--json]
   ${PROGRAM_NAME} status --agent <id> | --session <id> | --message <id> [--json]
@@ -718,13 +1293,24 @@ Commands:
                        submit (default), append only (--no-submit), or submit
                        the current input (--submit-only)
   agents               List registered agents and dsh-tui sessions with status
+  history              Read durable message history and threads
+  claim                Create advisory path claims
+  claims               List advisory path claims
+  release              Release your path claims
+  task                 Lightweight task board (create/list/update)
+  prune                Remove expired/old hub messages, requests, and claims
+  remind               Print unread count for hooks/status lines
+  ui                   Serve a read-only local dashboard (loopback by default)
   receive              Consume unread messages addressed to an agent
   wait                 Wait for a reply or dsh-tui turn completion and return
                        response/status
   status               Inspect an agent, session, or message without waiting
   mcp                  Run a stdio MCP server exposing list_sessions,
                        list_agents, register_agent, send_message, reply,
-                       receive_messages, wait_for_response, and get_status
+                       receive_messages, wait_for_response, get_status,
+                       list_messages, broadcast_message, claim_paths,
+                       list_claims, release_claims, create_task,
+                       update_task, and list_tasks
 
 list options:
       --json           Print one JSON result on stdout
@@ -738,6 +1324,7 @@ send options:
       --idempotency-key <key>
                        Return the original receipt when retried with the same key
       --wake           Also inject a wake prompt into the target's live dsh-tui session
+      --ttl <ms>       Expire a queued agent message after this lifetime
   -s, --session <id>   Target session id (exact or unique prefix >= 4 chars)
       --pid <pid>      Target dsh-tui process id
       --cwd <dir>      Target working directory (exact match after realpath;
@@ -767,6 +1354,7 @@ broadcast options:
       --include-offline
                        Also queue for known offline agents
       --wake           Also inject wake prompts into targets with live dsh-tui sessions
+      --ttl <ms>       Expire queued agent messages after this lifetime
       --stdin          Read the message from standard input
       --json           Print one JSON result on stdout
 
@@ -796,9 +1384,33 @@ status options:
       --message <id>   Inspect a sent message, its delivery, reply, and status
       --json           Print one JSON result on stdout
 
+claim options:
+      --from <id>      Claiming agent id (default: $AGENT_POSTBOX_AGENT_NAME or cli)
+      --ttl <ms>       Claim lifetime (default: 900000, max: 86400000)
+      --note <text>    Optional note
+      --json           Print one JSON result on stdout
+
+task create options:
+      --title <text>   Task title (required)
+      --description <text>
+      --assignee <id>  Assignee agent id
+      --tag <tag>      Repeatable tag
+      --status <status>
+                       open, in_progress, blocked, done, or cancelled
+      --from <id>      Creator agent id (default: cli)
+      --json
+
+task update options:
+      --title <text> / --description <text> / --result <text>
+      --assignee <id>  Assign agent (use --clear-assignee to unassign)
+      --status <status>
+      --clear-assignee
+      --from <id>      Updating agent id (default: cli)
+      --json
+
 MCP server registration:
-  claude mcp add --scope user dsh-tui -- ${PROGRAM_NAME} mcp --name claude --kind claude-code
-  codex mcp add dsh-tui -- ${PROGRAM_NAME} mcp --name codex --kind codex
+  claude mcp add --scope user postbox -- ${PROGRAM_NAME} mcp --name claude --kind claude-code
+  codex mcp add postbox -- ${PROGRAM_NAME} mcp --name codex --kind codex
 
 Examples:
   ${PROGRAM_NAME} list
@@ -816,7 +1428,22 @@ Examples:
 }
 
 export async function runCli(argv = process.argv.slice(2), io = defaultIo()) {
-  const jsonCommands = new Set(['list', 'send', 'broadcast', 'agents', 'history', 'receive', 'wait', 'status'])
+  const jsonCommands = new Set([
+    'list',
+    'send',
+    'broadcast',
+    'agents',
+    'history',
+    'claim',
+    'claims',
+    'release',
+    'task',
+    'prune',
+    'remind',
+    'receive',
+    'wait',
+    'status',
+  ])
   const wantsJson = jsonCommands.has(argv[0]) && argv.includes('--json')
   try {
     if (argv.length === 0) {
@@ -839,6 +1466,13 @@ export async function runCli(argv = process.argv.slice(2), io = defaultIo()) {
     if (command === 'broadcast') return await runBroadcast(rest, io)
     if (command === 'agents') return await runAgents(rest, io)
     if (command === 'history') return await runHistory(rest, io)
+    if (command === 'claim') return await runClaim(rest, io)
+    if (command === 'claims') return await runClaims(rest, io)
+    if (command === 'release') return await runRelease(rest, io)
+    if (command === 'task') return await runTask(rest, io)
+    if (command === 'prune') return await runPrune(rest, io)
+    if (command === 'remind') return await runRemind(rest, io)
+    if (command === 'ui') return await runUi(rest, io)
     if (command === 'receive') return await runReceive(rest, io)
     if (command === 'wait') return await runWait(rest, io)
     if (command === 'status') return await runStatus(rest, io)

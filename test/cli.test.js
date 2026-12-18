@@ -379,3 +379,99 @@ test('CLI reports dsh-tui session status and completion from the DSH log', async
   assert.equal(parseJsonLine(self).error.code, 'INVALID_ARGUMENT')
   assert.equal(mock.received.length, 0)
 })
+
+test('CLI claim, task, remind, and prune commands work', async (t) => {
+  const { project } = useInjectFixture(t)
+  registerAgent({ name: 'alice', kind: 'claude-code', cwd: project })
+  registerAgent({ name: 'bob', kind: 'codex', cwd: project })
+  t.after(() => {
+    unregisterAgent({ name: 'alice' })
+    unregisterAgent({ name: 'bob' })
+  })
+
+  const claim = await runBin(
+    ['claim', '--json', '--from', 'alice', '--note', 'mine', 'src/a.ts'],
+    { cwd: project },
+  )
+  assert.equal(claim.code, 0, claim.stderr)
+  const claimResult = parseJsonLine(claim)
+  assert.equal(claimResult.agent_id, 'alice')
+  assert.match(claimResult.claim_id, /^claim-/)
+
+  const listedClaims = await runBin(['claims', '--json'], { cwd: project })
+  assert.equal(listedClaims.code, 0, listedClaims.stderr)
+  assert.equal(parseJsonLine(listedClaims).claims.length, 1)
+
+  const released = await runBin(
+    ['release', '--json', '--from', 'alice', claimResult.claim_id],
+    { cwd: project },
+  )
+  assert.equal(released.code, 0, released.stderr)
+  assert.equal(parseJsonLine(released).count, 1)
+
+  const created = await runBin(
+    [
+      'task',
+      'create',
+      '--json',
+      '--from',
+      'alice',
+      '--title',
+      'CLI task',
+      '--assignee',
+      'bob',
+      '--tag',
+      'cli',
+    ],
+    { cwd: project },
+  )
+  assert.equal(created.code, 0, created.stderr)
+  const task = parseJsonLine(created)
+  assert.equal(task.status, 'open')
+  assert.equal(task.assignee, 'bob')
+
+  const listedTasks = await runBin(
+    ['task', 'list', '--json', '--assignee', 'bob'],
+    { cwd: project },
+  )
+  assert.equal(listedTasks.code, 0, listedTasks.stderr)
+  assert.equal(parseJsonLine(listedTasks).tasks.length, 1)
+
+  const updated = await runBin(
+    [
+      'task',
+      'update',
+      '--json',
+      '--from',
+      'bob',
+      task.task_id,
+      '--status',
+      'done',
+      '--result',
+      'shipped',
+    ],
+    { cwd: project },
+  )
+  assert.equal(updated.code, 0, updated.stderr)
+  assert.equal(parseJsonLine(updated).status, 'done')
+  assert.equal(parseJsonLine(updated).result, 'shipped')
+
+  const sent = await runBin(
+    ['send', '--json', '--from', 'alice', '--to', 'bob', 'hello'],
+    { cwd: project },
+  )
+  assert.equal(sent.code, 0, sent.stderr)
+  const reminded = await runBin(['remind', '--json', '--agent', 'bob'], { cwd: project })
+  assert.equal(reminded.code, 0, reminded.stderr)
+  const reminder = parseJsonLine(reminded)
+  assert.equal(reminder.unread_count, 1)
+  assert.equal(reminder.messages[0].from, 'alice')
+
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const pruned = await runBin(['prune', '--json', '--older-than-days', '0'], { cwd: project })
+  assert.equal(pruned.code, 0, pruned.stderr)
+  const pruneResult = parseJsonLine(pruned)
+  assert.equal(pruneResult.ok, true)
+  assert.ok(pruneResult.messages_removed >= 1)
+  assert.ok(pruneResult.requests_removed >= 1)
+})

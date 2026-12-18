@@ -21,6 +21,7 @@ import {
 
 export const DEFAULT_WAIT_MS = 30000
 export const MAX_WAIT_MS = 600000
+export const MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -91,7 +92,7 @@ export function validateAgentName(name) {
   return name
 }
 
-function validateKind(kind) {
+export function validateKind(kind) {
   if (typeof kind !== 'string' || !AGENT_NAME_PATTERN.test(kind)) {
     throw new AgentError(
       'INVALID_ARGUMENT',
@@ -155,11 +156,19 @@ function validateIdempotencyKey(key) {
   return key
 }
 
-function validateLimit(limit) {
+export function validateLimit(limit) {
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new AgentError('INVALID_ARGUMENT', 'limit must be an integer between 1 and 100')
   }
   return limit
+}
+
+export function validateTtlMs(ttlMs) {
+  if (ttlMs === undefined || ttlMs === null) return null
+  if (typeof ttlMs !== 'number' || !Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_TTL_MS) {
+    throw new AgentError('INVALID_ARGUMENT', `ttl_ms must be an integer between 1 and ${MAX_TTL_MS}`)
+  }
+  return ttlMs
 }
 
 export function detectHarnessIdentity(env = process.env) {
@@ -193,7 +202,7 @@ export function detectHarnessIdentity(env = process.env) {
   return null
 }
 
-function validateText(text) {
+export function validateText(text) {
   if (typeof text !== 'string') {
     throw new AgentError('INVALID_ARGUMENT', 'Message text must be a string')
   }
@@ -206,7 +215,7 @@ function validateText(text) {
   return text
 }
 
-function validateWaitMs(value, label = 'timeout_ms') {
+export function validateWaitMs(value, label = 'timeout_ms') {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_WAIT_MS) {
     throw new AgentError('INVALID_ARGUMENT', `${label} must be an integer between 0 and ${MAX_WAIT_MS}`)
   }
@@ -230,6 +239,10 @@ function mailboxMessageFile(agentId, messageId) {
 
 function requestFile(messageId) {
   return path.join(requestsDir(), `${messageId}.json`)
+}
+
+function messageExpired(record, now = Date.now()) {
+  return typeof record.expiresAt === 'number' && record.expiresAt <= now
 }
 
 function idempotencyFile(from, key) {
@@ -266,6 +279,7 @@ function listMailboxRaw(agentId) {
     if (typeof record.id !== 'string' || typeof record.from !== 'string' || typeof record.to !== 'string') continue
     if (typeof record.text !== 'string' || typeof record.sentAt !== 'number') continue
     if (record.to !== agentId) continue
+    if (messageExpired(record)) continue
     messages.push(record)
   }
   return messages
@@ -309,6 +323,8 @@ export function publicMessage(record) {
     sent_at: iso(record.sentAt),
     reply_to: record.replyTo ?? null,
     read_at: iso(record.readAt),
+    expires_at: iso(record.expiresAt),
+    expired: messageExpired(record),
   }
 }
 
@@ -514,10 +530,11 @@ function writeRequestRecord(record) {
   writeJsonAtomic(requestFile(record.id), record)
 }
 
-export function sendAgentMessage({ from, to, text, replyTo, status = 'queued' }) {
+export function sendAgentMessage({ from, to, text, replyTo, status = 'queued', ttlMs }) {
   validateAgentName(from)
   validateAgentName(to)
   validateText(text)
+  const validatedTtl = validateTtlMs(ttlMs)
   if (from === to) {
     throw new AgentError('INVALID_ARGUMENT', 'Cannot send a message to the same agent')
   }
@@ -533,6 +550,7 @@ export function sendAgentMessage({ from, to, text, replyTo, status = 'queued' })
   const now = Date.now()
   const id = newId('msg')
   const conversationId = parent !== null ? parent.conversationId : newId('conv')
+  const expiresAt = validatedTtl === null ? null : now + validatedTtl
   const message = {
     id,
     conversationId,
@@ -542,6 +560,7 @@ export function sendAgentMessage({ from, to, text, replyTo, status = 'queued' })
     sentAt: now,
     replyTo: replyTo ?? null,
     readAt: null,
+    expiresAt,
   }
   const receipt = {
     ok: true,
@@ -554,6 +573,7 @@ export function sendAgentMessage({ from, to, text, replyTo, status = 'queued' })
     status,
     sent_at: iso(now),
     reply_to: replyTo ?? null,
+    expires_at: iso(expiresAt),
   }
   writeRequestRecord({
     id,
@@ -565,6 +585,7 @@ export function sendAgentMessage({ from, to, text, replyTo, status = 'queued' })
     sentAt: now,
     sentAtMs: now,
     replyTo: replyTo ?? null,
+    expiresAt,
     text,
     receipt,
   })
@@ -696,11 +717,13 @@ export async function dispatchSend({
   replyTo,
   idempotencyKey,
   wake = false,
+  ttlMs,
 }) {
   validateAgentName(from)
   if (typeof wake !== 'boolean') {
     throw new AgentError('INVALID_ARGUMENT', 'wake must be a boolean')
   }
+  const validatedTtl = validateTtlMs(ttlMs)
   if (idempotencyKey !== undefined) {
     validateIdempotencyKey(idempotencyKey)
     const fingerprint = JSON.stringify({
@@ -712,6 +735,7 @@ export async function dispatchSend({
       cwd: cwd ?? null,
       replyTo: replyTo ?? null,
       wake,
+      ttlMs: validatedTtl,
     })
     const existing = lookupIdempotency(from, idempotencyKey)
     if (existing !== null) {
@@ -735,6 +759,7 @@ export async function dispatchSend({
       replyTo,
       idempotencyKey,
       wake,
+      ttlMs: validatedTtl ?? undefined,
       fingerprint,
     })
   }
@@ -749,6 +774,7 @@ export async function dispatchSend({
     cwd,
     replyTo,
     wake,
+    ttlMs: validatedTtl ?? undefined,
   })
 }
 
@@ -769,6 +795,7 @@ async function dispatchSendInner({
   cwd,
   replyTo,
   wake,
+  ttlMs,
 }) {
   const selectors = []
   if (to !== undefined) selectors.push('to')
@@ -790,6 +817,7 @@ async function dispatchSendInner({
         text,
         replyTo,
         status: resolved.agent.live ? 'queued' : 'queued_offline',
+        ttlMs,
       })
       receipt.target_live = resolved.agent.live
       if (wake) {
@@ -805,6 +833,9 @@ async function dispatchSendInner({
       }
       return receipt
     }
+    if (ttlMs !== undefined) {
+      throw new AgentError('INVALID_ARGUMENT', 'ttl_ms is only supported for agent targets')
+    }
     const receipt = await sendViaDshTui({
       from,
       text,
@@ -814,6 +845,9 @@ async function dispatchSendInner({
       replyTo,
     })
     return receipt
+  }
+  if (ttlMs !== undefined) {
+    throw new AgentError('INVALID_ARGUMENT', 'ttl_ms is only supported for agent targets')
   }
   const receipt = await sendViaDshTui({
     from,
@@ -837,9 +871,11 @@ export async function broadcastMessage({
   cwd,
   includeOffline = false,
   wake = false,
+  ttlMs,
 }) {
   validateAgentName(from)
   validateText(text)
+  const validatedTtl = validateTtlMs(ttlMs)
   if (kind !== undefined) validateKind(kind)
   if (typeof includeOffline !== 'boolean') {
     throw new AgentError('INVALID_ARGUMENT', 'include_offline must be a boolean')
@@ -859,6 +895,7 @@ export async function broadcastMessage({
       to: target.agent_id,
       text,
       status: target.live ? 'queued' : 'queued_offline',
+      ttlMs: validatedTtl ?? undefined,
     })
     const entry = {
       agent_id: target.agent_id,
@@ -942,6 +979,8 @@ export function listMessages({ agentId, withAgent, conversationId, limit = 20 } 
       transport: record.transport ?? null,
       ...(record.sessionId === undefined ? {} : { session_id: record.sessionId }),
       read_at: iso(readAt),
+      expires_at: iso(record.expiresAt),
+      expired: typeof record.expiresAt === 'number' && record.expiresAt <= Date.now(),
       _sentAt: record.sentAtMs ?? record.sentAt,
     })
   }
@@ -1108,6 +1147,21 @@ async function waitForAgentReply(request, deadline, timeoutMs) {
         },
         reply,
         delivery: { state: 'replied', read_at: iso(reply.readAt) },
+      })
+    }
+    if (typeof request.expiresAt === 'number' && request.expiresAt <= Date.now()) {
+      const sent = readJson(mailboxMessageFile(request.to, request.id))
+      const readAt = sent !== null && typeof sent.readAt === 'number' ? sent.readAt : null
+      return makeResult({
+        request,
+        target: targetSummaryForRequest(request),
+        status: 'expired',
+        completed: false,
+        timed_out: false,
+        response: null,
+        completion: null,
+        reply: null,
+        delivery: { state: 'expired', read_at: iso(readAt) },
       })
     }
     const targetRecord = readAgentRecord(request.to)
@@ -1297,4 +1351,75 @@ export async function getStatus({ agentId, sessionId, messageId } = {}) {
     turn: analysis.turn,
     running: analysis.running,
   }
+}
+
+export function pruneHub({ olderThanMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
+  if (typeof olderThanMs !== 'number' || !Number.isFinite(olderThanMs) || olderThanMs < 0) {
+    throw new AgentError('INVALID_ARGUMENT', 'olderThanMs must be a non-negative number')
+  }
+  ensureHub()
+  const now = Date.now()
+  const cutoff = now - olderThanMs
+  const summary = {
+    expired_messages: 0,
+    messages_removed: 0,
+    requests_removed: 0,
+    idempotency_removed: 0,
+  }
+  let mailboxAgents = []
+  try {
+    mailboxAgents = fs.readdirSync(mailboxesDir(), { withFileTypes: true })
+  } catch {}
+  for (const entry of mailboxAgents) {
+    if (!entry.isDirectory()) continue
+    const directory = path.join(mailboxesDir(), entry.name)
+    let files = []
+    try {
+      files = fs.readdirSync(directory)
+    } catch {
+      continue
+    }
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue
+      const filePath = path.join(directory, file)
+      const record = readJson(filePath)
+      if (record !== null && messageExpired(record, now)) {
+        fs.rmSync(filePath, { force: true })
+        summary.expired_messages++
+      } else if (record !== null && typeof record.sentAt === 'number' && record.sentAt < cutoff) {
+        fs.rmSync(filePath, { force: true })
+        summary.messages_removed++
+      }
+    }
+  }
+  let requestFiles = []
+  try {
+    requestFiles = fs.readdirSync(requestsDir())
+  } catch {}
+  for (const file of requestFiles) {
+    if (!file.endsWith('.json')) continue
+    const filePath = path.join(requestsDir(), file)
+    const record = readJson(filePath)
+    const sentAt = record === null ? null : (record.sentAtMs ?? record.sentAt)
+    if (typeof sentAt === 'number' && sentAt < cutoff) {
+      fs.rmSync(filePath, { force: true })
+      summary.requests_removed++
+    }
+  }
+  let idempotencyFiles = []
+  try {
+    idempotencyFiles = fs.readdirSync(idempotencyDir())
+  } catch {}
+  for (const file of idempotencyFiles) {
+    if (!file.endsWith('.json')) continue
+    const filePath = path.join(idempotencyDir(), file)
+    try {
+      const stat = fs.statSync(filePath)
+      if (stat.mtimeMs < cutoff) {
+        fs.rmSync(filePath, { force: true })
+        summary.idempotency_removed++
+      }
+    } catch {}
+  }
+  return summary
 }

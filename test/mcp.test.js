@@ -94,6 +94,12 @@ test('MCP server exposes tools and forwards prompts', async (t) => {
     'reply',
     'wait_for_response',
     'get_status',
+    'claim_paths',
+    'list_claims',
+    'release_claims',
+    'create_task',
+    'update_task',
+    'list_tasks',
   ])
   assert.deepEqual(tools[1].inputSchema.required, ['message'])
 
@@ -450,4 +456,53 @@ test('MCP server auto-detects a dsh-tui session identity and supports wake', asy
   })
   assert.equal(waited.payload.status, 'completed')
   assert.equal(waited.payload.response, 'tui agent here')
+})
+
+test('MCP server exposes advisory path claims and the task board', async (t) => {
+  const { project } = useInjectFixture(t)
+  const alice = await startMcpProcess(['--name', 'alice', '--kind', 'claude-code'], { cwd: project })
+  const bob = await startMcpProcess(['--name', 'bob', '--kind', 'codex'], { cwd: project })
+  t.after(async () => {
+    await alice.close()
+    await bob.close()
+  })
+
+  const claim = await alice.callToolJson('claim_paths', {
+    paths: ['src/a.ts'],
+    note: 'editing a',
+  })
+  assert.equal(claim.payload.agent_id, 'alice')
+  assert.equal(claim.payload.note, 'editing a')
+  const conflict = await bob.callToolJson('claim_paths', { paths: ['src/a.ts'] })
+  assert.equal(conflict.result.isError, true)
+  assert.equal(conflict.payload.code, 'CLAIM_CONFLICT')
+  const listedClaims = await bob.callToolJson('list_claims', {})
+  assert.equal(listedClaims.payload.claims.length, 1)
+  const released = await alice.callToolJson('release_claims', {
+    claim_id: claim.payload.claim_id,
+  })
+  assert.equal(released.payload.count, 1)
+  const bobClaim = await bob.callToolJson('claim_paths', { paths: ['src/a.ts'] })
+  assert.equal(bobClaim.payload.agent_id, 'bob')
+
+  const created = await alice.callToolJson('create_task', {
+    title: 'Review the change',
+    assignee: 'bob',
+    tags: ['review'],
+  })
+  assert.equal(created.payload.status, 'open')
+  const taskId = created.payload.task_id
+  const bobTasks = await bob.callToolJson('list_tasks', { assignee: 'bob' })
+  assert.equal(bobTasks.payload.tasks.length, 1)
+  assert.equal(bobTasks.payload.tasks[0].task_id, taskId)
+  const updated = await bob.callToolJson('update_task', {
+    task_id: taskId,
+    status: 'done',
+    result: 'looks good',
+  })
+  assert.equal(updated.payload.status, 'done')
+  assert.equal(updated.payload.updated_by, 'bob')
+  const doneTasks = await alice.callToolJson('list_tasks', { status: 'done' })
+  assert.equal(doneTasks.payload.tasks.length, 1)
+  assert.equal(doneTasks.payload.tasks[0].result, 'looks good')
 })

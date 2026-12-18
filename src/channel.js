@@ -36,7 +36,10 @@ export function exitCodeFor(error) {
     error.code === 'SESSION_NOT_FOUND' ||
     error.code === 'AMBIGUOUS_SESSION' ||
     error.code === 'AGENT_NOT_FOUND' ||
-    error.code === 'MESSAGE_NOT_FOUND'
+    error.code === 'MESSAGE_NOT_FOUND' ||
+    error.code === 'CLAIM_NOT_FOUND' ||
+    error.code === 'CLAIM_CONFLICT' ||
+    error.code === 'TASK_NOT_FOUND'
   ) {
     return 3
   }
