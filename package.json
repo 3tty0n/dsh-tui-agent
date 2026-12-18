@@ -1,10 +1,11 @@
 {
-  "name": "@3tty0n/dsh-tui-agent",
+  "name": "@3tty0n/mcp-agent-postbox",
   "version": "0.1.0",
-  "description": "CLI and MCP server adapter that lets external agents send prompts to running dsh-tui sessions",
+  "description": "CLI and MCP server for agent-to-agent messaging and prompting running dsh-tui sessions with responses, completion, and status",
   "license": "MIT",
   "type": "module",
   "bin": {
+    "mcp-agent-postbox": "./bin/mcp-agent-postbox.js",
     "dsh-tui-agent": "./bin/dsh-tui-agent.js"
   },
   "exports": {
@@ -27,7 +28,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/3tty0n/dsh-tui-agent.git"
+    "url": "git+https://github.com/3tty0n/mcp-agent-postbox.git"
   },
   "keywords": [
     "dsh-tui",
@@ -35,6 +36,7 @@
     "mcp",
     "claude-code",
     "codex",
+    "opencode",
     "deepseek-harness"
   ]
 }

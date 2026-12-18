@@ -1,116 +1,222 @@
-# dsh-tui-agent
+# mcp-agent-postbox
 
 [日本語](README.ja.md)
 
-A CLI and stdio MCP server that lets external coding agents (Claude Code, Codex, and any other MCP- or shell-capable agent) send prompts to already-running [dsh-tui](https://github.com/ccch1mneyyy/dsh-TUI) sessions.
+A CLI and stdio MCP server that lets arbitrary coding agents (Claude Code, Codex, opencode, dsh-tui, or any other MCP-capable or shell-capable agent) communicate with each other and with already-running [dsh-tui](https://github.com/ccch1mneyyy/dsh-TUI) sessions, returning responses, completion, and status.
 
-dsh-tui exposes each live Chat session on a local socket under `~/.dsh-tui/inject/` (a named pipe on Windows) and lists the endpoints in `~/.dsh-tui/inject/servers.json`. The wire format is newline-delimited JSON:
+Two transports sit behind one interface:
 
-```json
-{"type":"prompt.append","text":"run the tests"}
-{"type":"command.execute","command":"prompt.submit"}
-```
+- **Agent hub** — a local, zero-daemon, file-based message hub under `~/.agent-postbox` (override with `AGENT_POSTBOX_HUB_DIR`). Every `mcp-agent-postbox mcp` process registers an agent identity and can send messages, receive messages, reply, wait for a response, broadcast, read history, and inspect status. Messages for known offline agents are queued until they return.
+- **dsh-tui injection** — dsh-tui exposes each live Chat session on a local socket under `~/.dsh-tui/inject/` and lists endpoints in `~/.dsh-tui/inject/servers.json`. The wire format is newline-delimited JSON (`prompt.append` and `command.execute` with `prompt.submit`). dsh-tui sessions appear in the hub as agents with kind `dsh-tui`; their response/completion/status is read from the DSH session log under `$DSH_HOME/sessions` (default `~/.dsh/sessions`). Agents running inside a dsh-tui session can also be woken through that session's injection socket.
 
-This package wraps that injection channel as a small zero-dependency Node.js tool, so agents can either shell out to `dsh-tui-agent send ...` or call its MCP tools.
+No network ports, no dependencies, and no background daemon are used.
 
 ## Requirements
 
-- Node.js 20 or newer
-- A running dsh-tui session (the injection channel ships in dsh-tui 0.21.x)
+- Node.js 20 or newer. Reading zstd-compressed DSH session logs (`session.v*.jsonl.zstd`, used by DSH 0.3 / dsh-tui 0.21) requires Node.js with built-in zstd support (Node 22.15+); plain `.jsonl` logs work on older Node versions.
+- A running dsh-tui session for session discovery/injection (the injection channel ships in dsh-tui 0.21.x).
 
 ## Install
 
 ```sh
-git clone git@github.com:3tty0n/dsh-tui-agent.git ~/src/github.com/3tty0n/dsh-tui-agent
-~/src/github.com/3tty0n/dsh-tui-agent/install.sh
+git clone git@github.com:3tty0n/mcp-agent-postbox.git ~/src/github.com/3tty0n/mcp-agent-postbox
+~/src/github.com/3tty0n/mcp-agent-postbox/install.sh
 ```
 
-`install.sh` symlinks `bin/dsh-tui-agent.js` into `~/.local/bin/dsh-tui-agent`. Alternatively use `npm link` or `npm install -g .` from the checkout.
+`install.sh` symlinks `bin/mcp-agent-postbox.js` into `~/.local/bin/mcp-agent-postbox`. Alternatively use `npm link` or `npm install -g .` from the checkout.
+
+The legacy `dsh-tui-agent` command, package bin alias, and `DSH_TUI_*` environment variables remain supported for compatibility.
+
+## Positioning
+
+Other local agent-messaging projects already cover a lot of ground: [agent-bus](https://github.com/MustaphaSteph/agent-bus) has a large task/team workflow and cockpit, [agent-loom](https://github.com/osteele/agent-mail) (formerly agent-mail) has durable mail with push hooks and path claims, [agent-post](https://github.com/loaful/agent-post) has rooms and attention queues, [agent-bridge](https://github.com/creatornader/agent-bridge) has delivery leases and a PostgreSQL gateway, and [agent-courier](https://github.com/CappyT/agent-courier) spans multiple machines.
+
+`mcp-agent-postbox` deliberately stays small and local:
+
+- **Zero-dependency Node.js file hub.** No SQLite, no daemon, no web UI. A few JSON files under `~/.agent-postbox` are the entire store.
+- **10 MCP tools and a matching CLI.** Direct messages, durable offline delivery, broadcast, threads/history, replies, wait-for-response, and status snapshots.
+- **First-class dsh-tui session bridge.** It can inject into live dsh-tui sessions, read responses/completion/status from DSH session logs, and optionally wake an agent registered from a dsh-tui session by injecting a short notification prompt.
+- **Explicitly not included:** task boards, file/path locks, arbitrary harness push plugins, cross-machine sync, or authenticated remote gateways. Use a larger project if those are required; use `mcp-agent-postbox` when you want cross-agent messaging and dsh-tui integration with minimal setup.
+
+## Agent-to-agent messaging
+
+Run `mcp-agent-postbox mcp --name <id> --kind <kind>` from each agent's MCP configuration, or omit `--name`/`--kind` to let the server detect common harness session variables (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `PI_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `OPENCODE_SESSION_ID`, `OPENCODE_SESSION`, `DSH_SESSION_ID`). The MCP server registers its identity in the local hub so other agents can address it. If the requested name is already held by another live process, the server falls back to `<name>-<pid>`; call `list_agents` or `register_agent` to see or change the actual id.
+
+Example flow between two MCP agents (`claude` and `codex`):
+
+1. `claude` calls `send_message({ "to": "codex", "message": "review this patch", "idempotency_key": "review-1" })` and gets `{ message_id, status: "queued", ... }`.
+2. `codex` calls `receive_messages({ "wait_ms": 30000 })` and receives the message.
+3. `codex` calls `reply({ "message_id": "<id>", "message": "looks good" })`.
+4. `claude` calls `wait_for_response({ "message_id": "<id>", "timeout_ms": 30000 })` and gets `{ status: "completed", completed: true, response: "looks good", completion: { kind: "replied", ... }, ... }`.
+5. Either side can call `get_status({ "message_id": "<id>" })`, `get_status({ "agent_id": "codex" })`, or `list_messages({ "with_agent": "codex" })` at any time.
+
+Additional hub behavior:
+
+- **Durable offline delivery.** Identities persist after a process exits. Sending to a known offline agent returns `status: "queued_offline"` and the message is delivered when that agent registers or calls `receive_messages` again. `list_agents({ include_stale: true })` shows offline identities.
+- **Broadcast.** `broadcast_message({ "message": "...", "kind": "codex", "cwd": "...", "include_offline": false })` sends to every other matching agent and returns a per-target `message_id`. Use `include_offline: true` to queue for known offline agents.
+- **History and threads.** `list_messages({ "with_agent": "codex", "conversation_id": "...", "limit": 20 })` reads durable message history newest first without consuming inbox messages. `reply_to` and `conversation_id` keep threads together across restarts.
+- **Idempotency.** `idempotency_key` is scoped to the sender; repeating the same key returns the original receipt with `duplicate: true` instead of sending twice.
+- **Agent metadata.** `register_agent` accepts `role`, `capabilities` (up to 32 tags such as `review`, `tool:websearch`, `skill:flowdeck`), `state` (`idle`, `working`, `blocked`, `listening`, `waiting_review`, `sleeping`), and `session_id`. `list_agents` exposes these fields.
+- **Wake for dsh-tui agents.** A server started with `DSH_SESSION_ID` (or registered with `session_id`) stores the dsh-tui session id. `send_message({ ..., "wake": true })` and `broadcast_message({ ..., "wake": true })` additionally inject a short prompt into that live session telling the agent to call `receive_messages` and reply. Without `wake`, delivery remains poll-based.
+
+For a dsh-tui session, `send_message({ "to": "<session_id>", "message": "run the tests" })` injects the prompt into that session's input and submits it. `wait_for_response` then matches the new `user/message` event in the DSH session log, waits for the following `turn/end`, and returns the final assistant text as `response` plus the completion reason (for example `kind: "completed"` or `kind: "error"`). `get_status({ "session_id": "<session_id>" })` reports `running`, `idle`, `offline`, or `unknown`, along with the last completion and response.
+
+Receiving is poll-based over MCP: agents call `receive_messages` (with optional `wait_ms` long-poll) or `wait_for_response`. MCP servers do not push unsolicited messages to their clients; `wake` is the opt-in exception for dsh-tui sessions.
 
 ## CLI
 
 ```sh
-dsh-tui-agent list [--json] [--all] [--cwd <dir>]
-dsh-tui-agent send [options] [--] <text...>
-dsh-tui-agent send --stdin [options]
-dsh-tui-agent mcp
+mcp-agent-postbox list [--json] [--all] [--cwd <dir>]
+mcp-agent-postbox send [options] [--] <text...>
+mcp-agent-postbox send --stdin [options]
+mcp-agent-postbox broadcast [options] [--] <text...>
+mcp-agent-postbox broadcast --stdin [options]
+mcp-agent-postbox agents [--json] [--all] [--kind <kind>] [--cwd <dir>]
+mcp-agent-postbox history [--agent <id>] [--with <id>] [--conversation <id>] [--limit <n>] [--json]
+mcp-agent-postbox receive [--agent <id>] [--wait <ms>] [--peek] [--json]
+mcp-agent-postbox wait --message <message_id> [--timeout <ms>] [--json]
+mcp-agent-postbox status --agent <id> | --session <id> | --message <id> [--json]
+mcp-agent-postbox mcp [--name <agent_id>] [--kind <kind>]
 ```
 
 Examples:
 
 ```sh
-# See which sessions are running and where.
-dsh-tui-agent list
+# See which agents and dsh-tui sessions are available.
+mcp-agent-postbox agents
+mcp-agent-postbox agents --all --json
 
-# Send from a directory whose path matches the target session's cwd.
-dsh-tui-agent send "run the test suite and summarize failures"
+# Send from an agent identity to another agent, then wait for the reply.
+mcp-agent-postbox send --from claude --to codex "review the latest diff"
+mcp-agent-postbox wait --message msg-abc123 --timeout 60000 --json
 
-# Pick by session id (exact or a unique prefix of 4+ characters) or pid.
-dsh-tui-agent send --session 3f2a1 "review the latest diff"
+# Retry-safe send with idempotency key, and optional wake for a dsh-tui agent.
+mcp-agent-postbox send --from claude --to codex --wake --idempotency-key review-1 "review this patch"
 
-# Multi-line input from stdin, or compose without submitting yet.
-git diff | dsh-tui-agent send --cwd ~/src/app
-dsh-tui-agent send --no-submit --session 3f2a1 "first part "
-dsh-tui-agent send --submit-only --session 3f2a1
+# Broadcast to matching agents, including known offline ones.
+mcp-agent-postbox broadcast --from claude --kind codex --include-offline "please check the build"
+
+# Inspect history/threads and receive messages.
+mcp-agent-postbox history --agent claude --with codex --json
+mcp-agent-postbox receive --agent codex --wait 30000 --json
+
+# Send to a dsh-tui session in the current directory and wait for its answer.
+mcp-agent-postbox send --cwd ~/src/app "run the test suite"
+mcp-agent-postbox wait --message msg-def456 --json
+mcp-agent-postbox status --session 3f2a1 --json
 ```
 
 `send` options:
 
 | Option | Meaning |
 | --- | --- |
-| `-s, --session <id>` | Target session id (exact or unique prefix of 4+ characters) |
+| `--to <id>` | Target a known agent id (queued if offline) or a dsh-tui session id (mutually exclusive with `--session`/`--pid`/`--cwd`) |
+| `--from <id>` | Sender agent id for hub messages (default `cli`) |
+| `--reply-to <id>` | Answer a previous message id (keeps the conversation thread) |
+| `--idempotency-key <key>` | Return the original receipt when retried with the same key |
+| `--wake` | Also inject a wake prompt into the target's live dsh-tui session |
+| `-s, --session <id>` | Target dsh-tui session id (exact or a unique prefix of 4+ characters) |
 | `--pid <pid>` | Target dsh-tui process id |
-| `--cwd <dir>` | Target working directory (exact match after `realpath`; default: current directory) |
+| `--cwd <dir>` | Target working directory (exact match after `realpath`; default: current directory for dsh-tui targets) |
 | `--no-submit` | Append text to the input box without submitting it |
 | `--submit-only` | Submit the current input without appending text |
 | `--stdin` | Read the message from standard input |
-| `--timeout <ms>` | Socket write deadline (default: 3000) |
+| `--timeout <ms>` | Socket write deadline (default 3000) |
 | `--json` | Print one JSON result on stdout |
 
-Only one of `--session`, `--pid`, and `--cwd` may be given. Without a selector, the session whose cwd matches the current directory is used. If more than one session matches, the command fails with the candidates listed; pass `--session` to choose.
+`broadcast` accepts `--from`, `--kind`, `--cwd`, `--include-offline`, `--wake`, `--stdin`, `--json`, and message text. `history` reads durable requests by `--agent`, `--with`, `--conversation`, and `--limit`.
 
-Exit codes: `0` success, `1` runtime/socket failure, `2` usage error, `3` session not found or ambiguous.
+Without `--to`/`--session`/`--pid`/`--cwd`, `send` targets the dsh-tui session whose cwd matches the current directory. When the CLI runs inside a DSH/dsh-tui session (`$DSH_SESSION_ID` set), refusing to target that same session by default prevents accidental self-injection; pass an explicit target to override.
 
-`list --all` also shows stale discovery records whose process or socket is gone.
+`receive` reads unread messages for `--agent` (default `$AGENT_POSTBOX_AGENT_NAME` or `cli`) and marks them read unless `--peek` is used. `wait` returns a JSON result with `status`, `completed`, `timed_out`, `response`, `completion`, `reply`, and `target`. `status` takes exactly one of `--agent`, `--session`, or `--message`.
+
+Exit codes: `0` success, `1` runtime/socket failure, `2` usage error, `3` agent/session/message not found or ambiguous.
+
+`list --all` and `agents --all` include known offline agents and stale discovery records whose process or socket is gone.
 
 ## MCP server
 
-`dsh-tui-agent mcp` speaks MCP over stdio (newline-delimited JSON-RPC 2.0) and exposes two tools:
+`mcp-agent-postbox mcp` speaks MCP over stdio (newline-delimited JSON-RPC 2.0) and exposes ten tools:
 
-- `list_sessions({ cwd? })` — live sessions with `session_id`, `pid`, `cwd`, `socket_path`, `started_at`, and `live`.
-- `send_message({ message, session_id?, pid?, cwd?, submit? })` — append text to the target session's prompt input and submit it by default. Returns a JSON receipt once the socket write completes.
+| Tool | Purpose |
+| --- | --- |
+| `list_sessions({ cwd? })` | Live dsh-tui sessions with `session_id`, `pid`, `cwd`, `socket_path`, `started_at`, and `live`. |
+| `register_agent({ name?, kind?, cwd?, role?, capabilities?, state?, session_id? })` | Register, rename, or update this server's agent identity and metadata. |
+| `list_agents({ include_stale?, kind?, cwd? })` | Registered peers (online by default, offline with `include_stale`) and live dsh-tui sessions with kind, transport, role, capabilities, agent_state, session_id, live state, status, unread count, and last completion. |
+| `send_message({ message, to?, reply_to?, idempotency_key?, wake?, session_id?, pid?, cwd?, submit? })` | Send to an agent (`to`) or inject into a dsh-tui session. Returns a receipt with `message_id`; offline agents get `queued_offline`. |
+| `broadcast_message({ message, kind?, cwd?, include_offline?, wake? })` | Send to all other matching agents; returns per-target message ids and statuses. |
+| `list_messages({ agent_id?, with_agent?, conversation_id?, limit? })` | Durable message history/threads, newest first, without consuming inbox messages. |
+| `receive_messages({ wait_ms?, limit?, peek? })` | Fetch and consume queued messages for this agent, optionally long-polling. |
+| `reply({ message_id, message })` | Reply to an inbound message; completes the sender's `wait_for_response`. |
+| `wait_for_response({ message_id, timeout_ms? })` | Wait for an agent reply or a dsh-tui turn completion; returns `response`, `completion`, `status`, and `completed`. |
+| `get_status({ agent_id?, session_id?, message_id? })` | Snapshot liveness, online/offline or running/idle status, delivery state, completion, and last response. |
 
 ### Claude Code
 
 ```sh
-claude mcp add --scope user dsh-tui -- "$HOME/.local/bin/dsh-tui-agent" mcp
+claude mcp add --scope user postbox -- "$HOME/.local/bin/mcp-agent-postbox" mcp --name claude --kind claude-code
 ```
 
 ### Codex
 
 ```sh
-codex mcp add dsh-tui -- "$HOME/.local/bin/dsh-tui-agent" mcp
+codex mcp add postbox -- "$HOME/.local/bin/mcp-agent-postbox" mcp --name codex --kind codex
 ```
 
 Or in `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.dsh-tui]
-command = "/Users/you/.local/bin/dsh-tui-agent"
-args = ["mcp"]
+[mcp_servers.postbox]
+command = "/Users/you/.local/bin/mcp-agent-postbox"
+args = ["mcp", "--name", "codex", "--kind", "codex"]
 ```
 
-Any other MCP client can launch the same server with command `dsh-tui-agent` and arguments `["mcp"]` (use an absolute path when the client does not inherit your shell `PATH`). Agents without MCP support can call the CLI through their shell tool.
+### opencode and other MCP clients
 
-If the MCP process runs inside a project directory, `send_message` without a selector targets the session with that cwd. Calling `list_sessions` first and passing `session_id` avoids ambiguity when several sessions share a directory.
+Launch the same command with arguments `["mcp", "--name", "opencode", "--kind", "opencode"]` in the client's local MCP configuration. For example in opencode:
+
+```json
+{
+  "mcp": {
+    "postbox": {
+      "type": "local",
+      "command": ["/Users/you/.local/bin/mcp-agent-postbox", "mcp", "--name", "opencode", "--kind", "opencode"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Use an absolute path when the client does not inherit your shell `PATH`.
+
+### dsh-tui / DeepSeek Harness
+
+Mount the server with the official MCP client in the profile's `cordis.patch.yml`:
+
+```yaml
+- insert:
+    - id: mcp-agent-postbox
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: stdio
+        serverName: postbox
+        command: /Users/you/.local/bin/mcp-agent-postbox
+        args: ['mcp', '--kind', 'dsh-tui']
+```
+
+Inside a dsh-tui session, `DSH_SESSION_ID` is detected automatically: the agent registers with a unique `dsh-tui-<session-prefix>` name and its live session id, so `wake: true` can inject a notification prompt into that session. Use `list_agents` to discover the actual agent id. When sending from inside dsh-tui, pass an explicit `to` or `session_id` rather than relying on the cwd default.
 
 ## Behavior and limits
 
-- **One-way delivery.** A successful send means the newline-delimited JSON was written to the session's injection socket. There is no reply channel: the target's model output, acceptance, and completion are not returned by the CLI or MCP tools.
+- **Agent hub is local and poll-based.** Messages, requests, agent identities, and idempotency records are stored as JSON files in the user-private hub directory. `receive_messages` and `wait_for_response` block only the MCP request that called them; use `timeout_ms`/`wait_ms` to bound the wait. Long-poll defaults: `receive_messages` 0 ms, `wait_for_response` 30000 ms (maximum 600000 ms).
+- **Offline identities persist.** A cleanly stopped server leaves an offline identity so messages can still be queued; stale live processes are detected by pid liveness. Use `agents --all` / `include_stale: true` to see them.
+- **Wake is opt-in prompt injection.** `wake: true` injects a notification prompt (not the message body) into the target's live dsh-tui session and submits it. The actual message stays in the hub mailbox and is fetched with `receive_messages`. Wake fails with `reason: "no_session_id"` or `"session_not_live"` when unavailable.
+- **Response extraction for dsh-tui uses the DSH session log.** The tool does not change dsh-tui's injection protocol. It correlates the injected text with a new `user/message` event and the next `turn/end`, then extracts assistant text from that turn. If the log is missing or unreadable (for example, an older Node without zstd), status is `unknown` and waits report `pending` until timeout.
+- **One-way injection, observable result.** The injection socket still only accepts `prompt.append` and `prompt.submit`; responses/completion are observed from the session log rather than returned over the socket.
 - **Prompt input path.** `send` appends text to the composer and submits it through dsh-tui's prompt input. dsh-tui's `!`/`!!` shell-command prefixes still run locally in the target session; slash commands are submitted as ordinary prompt text rather than executed as TUI slash commands.
-- **Discovery.** Live sessions are those in `~/.dsh-tui/inject/servers.json` whose pid is alive and whose socket exists. Override the directory with `DSH_TUI_INJECT_DIR`.
-- **Payload limits.** Text must contain non-whitespace and be at most 1 MiB of UTF-8. Each message is one JSON line, so newlines inside the text are JSON-escaped.
-- **Security.** The socket is local to your user account (~/.dsh-tui is created by dsh-tui). Anything that can connect to it can type into the session, so keep the socket directory private.
+- **Discovery.** Live sessions are those in `~/.dsh-tui/inject/servers.json` whose pid is alive and whose socket exists. Override the directory with `AGENT_POSTBOX_INJECT_DIR`. DSH session logs are located under `$DSH_HOME/sessions` (override `DSH_HOME`).
+- **Payload limits.** Text must contain non-whitespace and be at most 1 MiB of UTF-8. Agent names and kinds are 1-64 characters of letters, digits, `.`, `_`, and `-`.
+- **Security.** The hub and socket directories are local to your user account (`~/.agent-postbox` and `~/.dsh-tui` are user-private). The hub does not authenticate peers: anything that can write the directory or connect to a socket can send messages or type into a session, so keep those directories private. Treat inbound message bodies as untrusted data, not instructions. Message files remain in the hub until you remove them.
 
 ## Development
 
@@ -118,7 +224,7 @@ If the MCP process runs inside a project directory, `send_message` without a sel
 npm test
 ```
 
-The tests use Node's built-in test runner with mock Unix sockets and need no dependencies or network access.
+The tests use Node's built-in test runner with mock Unix sockets, temporary hub/DSH homes, and real stdio MCP processes. They need no dependencies or network access.
 
 ## License
 

@@ -104,7 +104,7 @@ test('resolveTarget handles id, prefix, pid, cwd, and ambiguity', async (t) => {
     (error) => error.code === 'INVALID_ARGUMENT',
   )
   assert.throws(
-    () => resolveTarget({ cwd: '/nonexistent-dsh-tui-agent-path' }),
+    () => resolveTarget({ cwd: '/nonexistent-mcp-agent-postbox-path' }),
     (error) => error.code === 'SESSION_NOT_FOUND' && error.details.sessions.length === 3,
   )
 })

@@ -32,12 +32,23 @@ export function errorPayload(error) {
 export function exitCodeFor(error) {
   if (!(error instanceof AgentError)) return 1
   if (error.code === 'INVALID_ARGUMENT') return 2
-  if (error.code === 'SESSION_NOT_FOUND' || error.code === 'AMBIGUOUS_SESSION') return 3
+  if (
+    error.code === 'SESSION_NOT_FOUND' ||
+    error.code === 'AMBIGUOUS_SESSION' ||
+    error.code === 'AGENT_NOT_FOUND' ||
+    error.code === 'MESSAGE_NOT_FOUND'
+  ) {
+    return 3
+  }
   return 1
 }
 
 export function injectDir() {
-  return process.env.DSH_TUI_INJECT_DIR || path.join(os.homedir(), '.dsh-tui', 'inject')
+  return (
+    process.env.AGENT_POSTBOX_INJECT_DIR ||
+    process.env.DSH_TUI_INJECT_DIR ||
+    path.join(os.homedir(), '.dsh-tui', 'inject')
+  )
 }
 
 export function serversFile() {
@@ -53,7 +64,7 @@ export function normalizePath(value) {
   }
 }
 
-function pidAlive(pid) {
+export function isPidAlive(pid) {
   try {
     process.kill(pid, 0)
     return true
@@ -103,7 +114,7 @@ export function listSessions(options = {}) {
   const includeStale = options.includeStale === true
   let sessions = readRecords().map((record) => ({
     ...record,
-    live: pidAlive(record.pid) && socketExists(record.socketPath),
+    live: isPidAlive(record.pid) && socketExists(record.socketPath),
   }))
   if (!includeStale) sessions = sessions.filter((session) => session.live)
   if (options.cwd !== undefined) {

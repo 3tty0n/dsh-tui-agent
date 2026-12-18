@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { runBin, startMockSession, useInjectFixture, waitFor } from '../support/helpers.js'
+import {
+  runBin,
+  startMcpProcess,
+  startMockSession,
+  useInjectFixture,
+  waitFor,
+} from '../support/helpers.js'
 
 const pkg = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
 
@@ -57,7 +64,7 @@ test('MCP server exposes tools and forwards prompts', async (t) => {
   const input = requestLines().map((line) => JSON.stringify(line)).join('\n') + '\n'
   const result = await runBin(['mcp'], {
     cwd: project,
-    env: { DSH_TUI_INJECT_DIR: inject },
+    env: { AGENT_POSTBOX_INJECT_DIR: inject },
     input,
   })
   assert.equal(result.code, 0, result.stderr)
@@ -70,13 +77,24 @@ test('MCP server exposes tools and forwards prompts', async (t) => {
 
   const init = byId.get(1).result
   assert.equal(init.protocolVersion, '2025-06-18')
-  assert.equal(init.serverInfo.name, 'dsh-tui')
+  assert.equal(init.serverInfo.name, 'mcp-agent-postbox')
   assert.equal(init.serverInfo.version, pkg.version)
   assert.deepEqual(init.capabilities.tools, { listChanged: false })
   assert.match(init.instructions, /list_sessions/)
 
   const tools = byId.get(2).result.tools
-  assert.deepEqual(tools.map((tool) => tool.name), ['list_sessions', 'send_message'])
+  assert.deepEqual(tools.map((tool) => tool.name), [
+    'list_sessions',
+    'send_message',
+    'register_agent',
+    'list_agents',
+    'broadcast_message',
+    'list_messages',
+    'receive_messages',
+    'reply',
+    'wait_for_response',
+    'get_status',
+  ])
   assert.deepEqual(tools[1].inputSchema.required, ['message'])
 
   const sessions = JSON.parse(byId.get(3).result.content[0].text).sessions
@@ -129,7 +147,7 @@ test('MCP server rejects malformed input and unknown tools', async (t) => {
   ]
   const result = await runBin(['mcp'], {
     cwd: project,
-    env: { DSH_TUI_INJECT_DIR: inject },
+    env: { AGENT_POSTBOX_INJECT_DIR: inject },
     input: lines.join('\n') + '\n',
   })
   assert.equal(result.code, 0, result.stderr)
@@ -142,4 +160,294 @@ test('MCP server rejects malformed input and unknown tools', async (t) => {
   assert.equal(responses[1].error.code, -32602)
   assert.equal(responses[2].result.isError, true)
   assert.equal(responses[3].result.protocolVersion, '2024-11-05')
+})
+
+test('MCP agents communicate, reply, wait for responses, and report status', async (t) => {
+  const { project } = useInjectFixture(t)
+  const claude = await startMcpProcess(['--name', 'claude', '--kind', 'claude-code'], {
+    cwd: project,
+  })
+  const codex = await startMcpProcess(['--name', 'codex', '--kind', 'codex'], {
+    cwd: project,
+  })
+  t.after(async () => {
+    await claude.close()
+    await codex.close()
+  })
+
+  const listed = await claude.callToolJson('list_agents', {})
+  const ids = listed.payload.agents.map((agent) => agent.agent_id).sort()
+  assert.deepEqual(ids, ['claude', 'codex'])
+  assert.ok(listed.payload.agents.every((agent) => agent.status === 'online'))
+
+  const sent = await claude.callToolJson('send_message', {
+    to: 'codex',
+    message: 'ping from claude',
+    idempotency_key: 'ping-1',
+  })
+  assert.equal(sent.payload.status, 'queued')
+  assert.equal(sent.payload.from, 'claude')
+  assert.equal(sent.payload.to, 'codex')
+  const messageId = sent.payload.message_id
+
+  const duplicate = await claude.callToolJson('send_message', {
+    to: 'codex',
+    message: 'ping from claude',
+    idempotency_key: 'ping-1',
+  })
+  assert.equal(duplicate.payload.duplicate, true)
+  assert.equal(duplicate.payload.message_id, messageId)
+
+  const inbox = await codex.callToolJson('receive_messages', { wait_ms: 1000 })
+  assert.equal(inbox.payload.messages.length, 1)
+  assert.equal(inbox.payload.messages[0].message_id, messageId)
+  assert.equal(inbox.payload.messages[0].from, 'claude')
+  assert.equal(inbox.payload.messages[0].message, 'ping from claude')
+
+  const replied = await codex.callToolJson('reply', {
+    message_id: messageId,
+    message: 'pong from codex',
+  })
+  assert.equal(replied.payload.to, 'claude')
+  assert.equal(replied.payload.reply_to, messageId)
+
+  const waited = await claude.callToolJson('wait_for_response', {
+    message_id: messageId,
+    timeout_ms: 1000,
+  })
+  assert.equal(waited.payload.status, 'completed')
+  assert.equal(waited.payload.completed, true)
+  assert.equal(waited.payload.timed_out, false)
+  assert.equal(waited.payload.response, 'pong from codex')
+  assert.equal(waited.payload.reply.from, 'codex')
+  assert.equal(waited.payload.completion.kind, 'replied')
+
+  const messageStatus = await claude.callToolJson('get_status', { message_id: messageId })
+  assert.equal(messageStatus.payload.status, 'completed')
+  assert.equal(messageStatus.payload.response, 'pong from codex')
+
+  const history = await claude.callToolJson('list_messages', { with_agent: 'codex' })
+  assert.equal(history.payload.messages.length, 2)
+  assert.ok(history.payload.messages.some((message) => message.message === 'ping from claude'))
+  assert.ok(history.payload.messages.some((message) => message.message === 'pong from codex'))
+
+  const codexStatus = await claude.callToolJson('get_status', { agent_id: 'codex' })
+  assert.equal(codexStatus.payload.status, 'online')
+  assert.equal(codexStatus.payload.live, true)
+
+  const renamed = await claude.callToolJson('register_agent', {
+    name: 'claude-code',
+    role: 'reviewer',
+    capabilities: ['review', 'tool:websearch'],
+    state: 'working',
+  })
+  assert.equal(renamed.payload.agent_id, 'claude-code')
+  assert.equal(renamed.payload.role, 'reviewer')
+  assert.deepEqual(renamed.payload.capabilities, ['review', 'tool:websearch'])
+  assert.equal(renamed.payload.agent_state, 'working')
+  const afterRename = await claude.callToolJson('list_agents', {})
+  const renamedIds = afterRename.payload.agents.map((agent) => agent.agent_id).sort()
+  assert.deepEqual(renamedIds, ['claude-code', 'codex'])
+
+  const followUp = await codex.callToolJson('send_message', {
+    to: 'claude-code',
+    message: 'after rename',
+  })
+  const claudeInbox = await claude.callToolJson('receive_messages', { wait_ms: 1000 })
+  assert.equal(claudeInbox.payload.messages.length, 1)
+  assert.equal(claudeInbox.payload.messages[0].message_id, followUp.payload.message_id)
+
+  const broadcast = await codex.callToolJson('broadcast_message', {
+    message: 'broadcast from codex',
+    kind: 'claude-code',
+  })
+  assert.equal(broadcast.payload.sent_count, 1)
+  assert.equal(broadcast.payload.targets[0].agent_id, 'claude-code')
+  const broadcastInbox = await claude.callToolJson('receive_messages', { wait_ms: 1000 })
+  assert.equal(broadcastInbox.payload.messages.length, 1)
+  assert.equal(broadcastInbox.payload.messages[0].message, 'broadcast from codex')
+})
+
+test('MCP send_message to a dsh-tui session returns response, completion, and status', async (t) => {
+  const { inject, project, dshHome } = useInjectFixture(t)
+  const sessionId = 'mcp-track-0001'
+  const mock = await startMockSession(inject, {
+    sessionId,
+    cwd: project,
+    pid: process.pid,
+  })
+  t.after(() => mock.close())
+
+  const logFile = path.join(dshHome, 'sessions', '--project--', sessionId, 'session.v4.jsonl')
+  fs.mkdirSync(path.dirname(logFile), { recursive: true })
+  const baseline = [
+    { type: 'session', seq: 0, time: 1000 },
+    { type: 'turn/start', seq: 1, time: 1001, data: { turn: 1 } },
+    {
+      type: 'assistant/message',
+      seq: 2,
+      time: 1002,
+      data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'old answer' }] } },
+    },
+    { type: 'turn/end', seq: 3, time: 1003, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  fs.writeFileSync(logFile, `${baseline.map((event) => JSON.stringify(event)).join('\n')}\n`)
+
+  const caller = await startMcpProcess(['--name', 'caller', '--kind', 'claude-code'], {
+    cwd: project,
+  })
+  t.after(async () => {
+    await caller.close()
+  })
+
+  const before = await caller.callToolJson('get_status', { session_id: sessionId })
+  assert.equal(before.payload.status, 'idle')
+  assert.equal(before.payload.response, 'old answer')
+  assert.equal(before.payload.completion.kind, 'completed')
+
+  const sent = await caller.callToolJson('send_message', {
+    to: sessionId,
+    message: 'run the checks',
+  })
+  assert.equal(sent.payload.status, 'injected')
+  assert.equal(sent.payload.target_kind, 'dsh-tui')
+  assert.equal(sent.payload.to, sessionId)
+  await waitFor(() => mock.received.length === 2)
+  assert.deepEqual(mock.received, [
+    { type: 'prompt.append', text: 'run the checks' },
+    { type: 'command.execute', command: 'prompt.submit' },
+  ])
+
+  const waiting = caller.callToolJson('wait_for_response', {
+    message_id: sent.payload.message_id,
+    timeout_ms: 2000,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const added = [
+    { type: 'turn/start', seq: 4, time: 2001, data: { turn: 2 } },
+    {
+      type: 'user/message',
+      seq: 5,
+      time: 2002,
+      data: {
+        content: [{ type: 'text', text: 'run the checks' }],
+        source: { kind: 'user' },
+        role: 'user',
+        id: 'new-user',
+      },
+    },
+    {
+      type: 'assistant/message',
+      seq: 6,
+      time: 2003,
+      data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'all green' }] } },
+    },
+    { type: 'turn/end', seq: 7, time: 2004, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  fs.appendFileSync(logFile, `${added.map((event) => JSON.stringify(event)).join('\n')}\n`)
+
+  const waited = await waiting
+  assert.equal(waited.payload.status, 'completed')
+  assert.equal(waited.payload.completed, true)
+  assert.equal(waited.payload.timed_out, false)
+  assert.equal(waited.payload.response, 'all green')
+  assert.equal(waited.payload.completion.kind, 'completed')
+  assert.equal(waited.payload.completion.turn, 2)
+
+  const messageStatus = await caller.callToolJson('get_status', {
+    message_id: sent.payload.message_id,
+  })
+  assert.equal(messageStatus.payload.status, 'completed')
+  assert.equal(messageStatus.payload.response, 'all green')
+
+  const after = await caller.callToolJson('get_status', { session_id: sessionId })
+  assert.equal(after.payload.status, 'idle')
+  assert.equal(after.payload.response, 'all green')
+  assert.equal(after.payload.turn, 2)
+
+  const slow = await caller.callToolJson('send_message', {
+    to: sessionId,
+    message: 'slow task',
+  })
+  await waitFor(() => mock.received.length === 4)
+  const timedOut = await caller.callToolJson('wait_for_response', {
+    message_id: slow.payload.message_id,
+    timeout_ms: 60,
+  })
+  assert.equal(timedOut.payload.status, 'pending')
+  assert.equal(timedOut.payload.completed, false)
+  assert.equal(timedOut.payload.timed_out, true)
+  assert.equal(timedOut.payload.response, null)
+})
+
+test('MCP server falls back to a unique agent name when the requested name is taken', async (t) => {
+  const { project } = useInjectFixture(t)
+  const first = await startMcpProcess(['--name', 'shared', '--kind', 'codex'], { cwd: project })
+  const second = await startMcpProcess(['--name', 'shared', '--kind', 'codex'], { cwd: project })
+  t.after(async () => {
+    await first.close()
+    await second.close()
+  })
+  const listed = await first.callToolJson('list_agents', {})
+  const ids = listed.payload.agents.map((agent) => agent.agent_id).sort()
+  assert.equal(ids.length, 2)
+  assert.ok(ids.includes('shared'))
+  const other = ids.find((id) => id !== 'shared')
+  assert.match(other, /^shared-\d+$/)
+  assert.equal(other, `shared-${second.child.pid}`)
+})
+
+test('MCP server auto-detects a dsh-tui session identity and supports wake', async (t) => {
+  const { inject, project } = useInjectFixture(t)
+  const sessionId = 'auto-session-0001'
+  const mock = await startMockSession(inject, {
+    sessionId,
+    cwd: project,
+    pid: process.pid,
+  })
+  t.after(() => mock.close())
+
+  const bot = await startMcpProcess([], {
+    cwd: project,
+    env: { DSH_SESSION_ID: sessionId },
+  })
+  const sender = await startMcpProcess(['--name', 'sender', '--kind', 'claude-code'], {
+    cwd: project,
+    env: { DSH_SESSION_ID: '' },
+  })
+  t.after(async () => {
+    await bot.close()
+    await sender.close()
+  })
+
+  const listed = await sender.callToolJson('list_agents', {})
+  const auto = listed.payload.agents.find((agent) => agent.kind === 'dsh-tui' && agent.transport === 'mailbox')
+  assert.ok(auto, JSON.stringify(listed.payload.agents))
+  assert.match(auto.agent_id, /^dsh-tui-/)
+  assert.equal(auto.session_id, sessionId)
+
+  const sent = await sender.callToolJson('send_message', {
+    to: auto.agent_id,
+    message: 'hello tui agent',
+    wake: true,
+  })
+  assert.equal(sent.payload.status, 'queued')
+  assert.equal(sent.payload.wake.delivered, true)
+  await waitFor(() => mock.received.length === 2)
+  assert.match(mock.received[0].text, /New message from sender/)
+
+  const inbox = await bot.callToolJson('receive_messages', { wait_ms: 1000 })
+  assert.equal(inbox.payload.messages.length, 1)
+  assert.equal(inbox.payload.messages[0].message, 'hello tui agent')
+  const replied = await bot.callToolJson('reply', {
+    message_id: inbox.payload.messages[0].message_id,
+    message: 'tui agent here',
+  })
+  assert.equal(replied.payload.to, 'sender')
+  const waited = await sender.callToolJson('wait_for_response', {
+    message_id: sent.payload.message_id,
+    timeout_ms: 1000,
+  })
+  assert.equal(waited.payload.status, 'completed')
+  assert.equal(waited.payload.response, 'tui agent here')
 })
